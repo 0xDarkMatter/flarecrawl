@@ -560,6 +560,13 @@ flarecrawl tech-detect URL --stealth --proxy http://localhost:8080
 flarecrawl tech-detect URL --render --json
 ```
 
+**Landmine: `wappalyzer_data/custom_fingerprints.json` is the canonical overlay for
+every consumer** (Fathom, OTDB, PHPScan vendor stamped copies). Edit it here only, run
+`tests/test_overlay_detections.py`, commit, then `uv run python scripts/sync_overlay.py
+<consumer data dir>` (`--check` reports drift). Never match the bare word "Craft": agency
+sites that sell Craft name it in their copy. Diff and decision:
+`docs/overlay-consolidation.md`.
+
 Live example - the difference `--render` makes on a JS-heavy SPA:
 
 ```

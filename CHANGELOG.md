@@ -5,6 +5,16 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Canonical Wappalyzer overlay.** `custom_fingerprints.json` is now the one overlay
+  Fathom, OTDB and PHPScan share; `scripts/sync_overlay.py` vendors byte-identical
+  stamped copies (with the GPL-3.0 notice) and `--check` reports drift. Diff of the
+  three former overlays and the decision: `docs/overlay-consolidation.md`.
+- **Craft CMS on CDN-cached sites:** matches the SEOmatic generator and `/cpresources/`
+  asset paths (src/href only); never the bare word "Craft".
+- **Quandoo:** scriptSrc `quandoo\.\w+` (regional hosts), merged from Fathom's overlay.
+
 ## [0.31.1] - 2026-06-17
 
 ### Fixed
