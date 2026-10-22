@@ -16,10 +16,16 @@ Usage:
     client = WappalyzerClient()
     detections = client.analyze(html=page_html, headers=response_headers)
     # [Detection(name="WordPress", version="6.4", categories=["CMS"], ...), ...]
+
+Sections: Detection / WappalyzerClient (load + overlay merge, analyze) /
+module singleton / pattern parsing helpers / DOM element matching.
+Fathom, OTDB and PHPScan (JS) carry ports of analyze(); behaviour changes
+here should be mirrored there.
 """
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import re
@@ -247,6 +253,9 @@ class WappalyzerClient:
         meta = {k.lower(): v for k, v in (meta or {}).items()}
 
         detections: dict[str, Detection] = {}
+        # Views of `html` shared by every fingerprint, each built at most
+        # once per call. Building them per tech cost ~12 s on a 1.4 MB page.
+        page = _Page(html)
 
         for tech_name, tech in self._techs.items():
             confidence = 0
@@ -333,11 +342,9 @@ class WappalyzerClient:
 
             # --- scripts: regex match on inline <script> content ---
             if tech.get("scripts"):
-                inline_scripts = re.findall(r'<script[^>]*>(.*?)</script>', html, re.DOTALL | re.IGNORECASE)
-                script_text = "\n".join(inline_scripts)
                 for pattern in _as_list(tech.get("scripts", [])):
                     pat, meta_info = _parse_pattern(pattern)
-                    m = _safe_match(pat, script_text)
+                    m = _safe_match(pat, page.script_text)
                     if m:
                         confidence = max(confidence, meta_info.get("confidence", 100))
                         v = _extract_version(m, meta_info)
@@ -346,8 +353,7 @@ class WappalyzerClient:
 
             # --- css: regex match on inline <style> content ---
             if tech.get("css") and html:
-                inline_styles = re.findall(r'<style[^>]*>(.*?)</style>', html, re.DOTALL | re.IGNORECASE)
-                style_text = "\n".join(inline_styles)
+                style_text = page.style_text
                 if style_text:
                     for pattern in _as_list(tech.get("css", [])):
                         pat, meta_info = _parse_pattern(pattern)
@@ -385,34 +391,30 @@ class WappalyzerClient:
                             confidence = max(confidence, c)
 
             # --- dom: CSS selector presence (simplified) ---
+            # Selector-only entries use the cheap whole-page heuristic
+            # (_check_dom_pattern). Entries with `attributes` / `text`
+            # checks run each pattern against the attribute value / text
+            # of the elements the selector names, never the whole page:
+            # see _match_dom_checks for why.
             if tech.get("dom") and html:
                 for selector_info in _as_list(tech["dom"]):
                     if isinstance(selector_info, str):
-                        if _check_dom_pattern(selector_info, html):
+                        if _check_dom_pattern(selector_info, html, page.lower):
                             confidence = max(confidence, 100)
                     elif isinstance(selector_info, dict):
                         for selector, checks in selector_info.items():
-                            if not _check_dom_pattern(selector, html):
-                                continue
-                            if not isinstance(checks, dict):
-                                confidence = max(confidence, 100)
-                                continue
-                            if "text" in checks:
-                                text_pattern = checks["text"]
-                                if not _safe_match(text_pattern, html):
+                            if isinstance(checks, dict):
+                                if "properties" in checks:
+                                    continue  # JS properties need a live DOM
+                                if "attributes" in checks or "text" in checks:
+                                    hit = _match_dom_checks(selector, checks, page)
+                                    if hit:
+                                        confidence = max(confidence, hit[0])
+                                        if hit[1]:
+                                            version = hit[1]
                                     continue
-                            if "properties" in checks:
-                                continue
-                            c = 100
-                            attrs = checks.get("attributes", {})
-                            for attr_name, attr_pat in attrs.items():
-                                pat, mi = _parse_pattern(attr_pat)
-                                c = mi.get("confidence", c)
-                                if pat and not _safe_match(pat, html):
-                                    c = 0
-                                    break
-                            if c > 0:
-                                confidence = max(confidence, c)
+                            if _check_dom_pattern(selector, html, page.lower):
+                                confidence = max(confidence, 100)
 
             # Record detection
             if confidence > 0:
@@ -656,16 +658,33 @@ def _as_list(value) -> list:
     return []
 
 
-def _check_dom_pattern(selector: str, html: str) -> bool:
+def _check_dom_pattern(selector: str, html: str, html_lower: str | None = None) -> bool:
     """Simplified DOM selector check against raw HTML.
 
-    Handles compound attribute selectors by requiring ALL attribute
-    patterns in the selector to match within the same HTML tag.
+    Each `[attr op value]` condition must match somewhere in the page; they
+    are NOT required to sit on the same tag (a loose heuristic, used only
+    for selector-only `dom` entries; checks with patterns go through
+    _match_dom_checks).
+
+    `html_lower` enables a substring prefilter: every regex below embeds its
+    value literally, so a value absent from the lowercased page cannot
+    match and the ~13 ms regex scan of a 1.4 MB page is skipped. Only ASCII
+    values are prefiltered: re.IGNORECASE also folds a few non-ASCII code
+    points onto ASCII letters (U+212A KELVIN SIGN, U+017F LONG S), which
+    str.lower() does not.
     """
+    def _absent(value: str) -> bool:
+        return (
+            html_lower is not None and value.isascii()
+            and value.lower() not in html_lower
+        )
+
     attr_patterns = re.findall(r'\[(\w+)([*^$~|]?)=["\']([^"\']*)["\']', selector)
 
     if attr_patterns:
         for attr_name, operator, attr_value in attr_patterns:
+            if attr_value and _absent(attr_value):
+                return False
             escaped = re.escape(attr_value)
             if operator == "*":
                 pattern = f'{attr_name}=["\'][^"\']*{escaped}[^"\']*["\']'
@@ -687,14 +706,255 @@ def _check_dom_pattern(selector: str, html: str) -> bool:
     class_match = re.search(r'\.(\w[\w-]+)', selector)
     if class_match:
         cls = class_match.group(1)
-        if len(cls) < 5:
+        if len(cls) < 5 or _absent(cls):
             return False
         escaped = re.escape(cls)
         return _safe_match(f'class=["\'][^"\']*{escaped}', html) is not None
 
     id_match = re.search(r'#(\w[\w-]+)', selector)
     if id_match:
+        if _absent(id_match.group(1)):
+            return False
         id_val = re.escape(id_match.group(1))
         return _safe_match(f'id=["\'][^"\']*{id_val}', html) is not None
 
     return False
+
+
+# ---------------------------------------------------------------------------
+# DOM element matching (dom entries with `attributes` / `text` checks)
+#
+# Wappalyzer's `{selector: {"attributes": {attr: pattern}}}` means "an
+# element matching `selector` whose `attr` matches `pattern`" (`text`: the
+# element's text). The engine once ran these patterns over the whole page,
+# which (1) matched text outside the element, (2) made `^`-anchored
+# patterns unmatchable, (3) never extracted versions, and (4) let greedy
+# patterns backtrack across the page: upstream Tailwind's
+# `assets.*index\.v...` took 10 s of a 47 s analyze() on a 1.4 MB page.
+#
+# The page's start tags are indexed once per analyze() with regexes (no
+# parser dependency: Fathom, OTDB and PHPScan's JS port mirror this code).
+# Selector support is deliberately partial: only the last compound of
+# each comma-separated selector is checked (tag, #id, .class, [attr],
+# [attr op value]); ancestors and pseudo-classes are ignored, so matching
+# is looser than a browser. An unparseable selector matches nothing.
+# ---------------------------------------------------------------------------
+
+# A start tag. Attribute text may hold '>' inside quotes. The single-char
+# alternation keeps the scan linear on unterminated tags (no nested `+`).
+_TAG_RE = re.compile(r"""<([a-zA-Z][\w:-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>""")
+_ATTR_RE = re.compile(
+    r"""([^\s"'>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?"""
+)
+_INLINE_SCRIPT_RE = re.compile(r'<script[^>]*>(.*?)</script>', re.DOTALL | re.IGNORECASE)
+_INLINE_STYLE_RE = re.compile(r'<style[^>]*>(.*?)</style>', re.DOTALL | re.IGNORECASE)
+_STRIP_TAGS_RE = re.compile(r"<[^>]*>")
+
+# One element: (tag, {attr: value}, offset just past its start tag).
+_Element = tuple[str, dict[str, str], int]
+
+
+class _Page:
+    """Per-analyze() views of the HTML, each derived lazily and at most once."""
+
+    def __init__(self, html: str):
+        self.html = html
+        self._lower: str | None = None
+        self._script_text: str | None = None
+        self._style_text: str | None = None
+        self._by_tag: dict[str, list[_Element]] | None = None
+        self._by_attr: dict[str, list[_Element]] = {}
+
+    @property
+    def lower(self) -> str:
+        if self._lower is None:
+            self._lower = self.html.lower()
+        return self._lower
+
+    @property
+    def script_text(self) -> str:
+        if self._script_text is None:
+            self._script_text = "\n".join(_INLINE_SCRIPT_RE.findall(self.html))
+        return self._script_text
+
+    @property
+    def style_text(self) -> str:
+        if self._style_text is None:
+            self._style_text = "\n".join(_INLINE_STYLE_RE.findall(self.html))
+        return self._style_text
+
+    def _index(self) -> dict[str, list[_Element]]:
+        if self._by_tag is None:
+            by_tag: dict[str, list[_Element]] = {}
+            by_attr: dict[str, list[_Element]] = {}
+            for m in _TAG_RE.finditer(self.html):
+                attrs: dict[str, str] = {}
+                for a in _ATTR_RE.finditer(m.group(2)):
+                    name = a.group(1).lower()
+                    if name not in attrs:  # first wins, as in browsers
+                        attrs[name] = next(
+                            (g for g in a.group(2, 3, 4) if g is not None), ""
+                        )
+                el: _Element = (m.group(1).lower(), attrs, m.end())
+                by_tag.setdefault(el[0], []).append(el)
+                for name in attrs:
+                    by_attr.setdefault(name, []).append(el)
+            self._by_tag, self._by_attr = by_tag, by_attr
+        return self._by_tag
+
+    def candidates(self, compound: _Compound) -> list[_Element]:
+        """Elements that could match `compound`: its tag's, else the
+        rarest required attribute's (class/id included)."""
+        by_tag = self._index()
+        tag, ids, classes, conds = compound
+        if tag:
+            return by_tag.get(tag, [])
+        needed = [name for name, _, _ in conds]
+        if ids:
+            needed.append("id")
+        if classes:
+            needed.append("class")
+        if not needed:
+            return [el for els in by_tag.values() for el in els]
+        return min((self._by_attr.get(n, []) for n in needed), key=len)
+
+    def text_of(self, el: _Element) -> str:
+        """Text up to the element's first closing tag, tags stripped.
+
+        Nested same-name children end it early; good enough for the short
+        footer/badge strings `text` checks target."""
+        close = re.compile(rf"</{re.escape(el[0])}\s*>", re.IGNORECASE).search(self.html, el[2])
+        if close is None:
+            return ""
+        return _STRIP_TAGS_RE.sub("", self.html[el[2]:close.start()])
+
+
+# (tag or None, ids, classes, ((attr, op, value), ...)); op "" = present.
+_Compound = tuple[str | None, tuple[str, ...], tuple[str, ...], tuple[tuple[str, str, str], ...]]
+
+_COMPOUND_PART_RE = re.compile(
+    r"""\#([\w-]+)"""
+    r"""|\.([\w-]+)"""
+    r"""|\[\s*([\w:-]+)\s*(?:([*^$~|]?=)\s*(?:"([^"]*)"|'([^']*)'|([^\]\s]+)))?\s*(?:[iIsS]\s*)?\]"""
+    r"""|::?[\w-]+(?:\((?:[^()]|\([^()]*\))*\))?"""
+)
+
+
+def _split_top_level(s: str, seps: str) -> list[str]:
+    """Split `s` on any char in `seps` outside brackets, parens and quotes."""
+    out, buf, depth, quote = [], [], 0, ""
+    for ch in s:
+        if quote:
+            quote = "" if ch == quote else quote
+        elif ch in "\"'":
+            quote = ch
+        elif ch in "[(":
+            depth += 1
+        elif ch in "])":
+            depth -= 1
+        elif depth == 0 and ch in seps:
+            out.append("".join(buf))
+            buf = []
+            continue
+        buf.append(ch)
+    out.append("".join(buf))
+    return [p.strip() for p in out if p.strip()]
+
+
+@functools.lru_cache(maxsize=4096)
+def _parse_selector(selector: str) -> tuple[_Compound, ...]:
+    """Last compound of each comma-separated selector; () if unparseable."""
+    compounds: list[_Compound] = []
+    for alternative in _split_top_level(selector, ","):
+        last = _split_top_level(alternative, " \t\n>+~")[-1]
+        m = re.match(r"([a-zA-Z][\w-]*|\*)?", last)
+        tag = (m.group(1) or "").lower() if m else ""
+        pos = m.end() if m else 0
+        ids: list[str] = []
+        classes: list[str] = []
+        conds: list[tuple[str, str, str]] = []
+        while pos < len(last):
+            p = _COMPOUND_PART_RE.match(last, pos)
+            if not p:
+                logger.debug("dom selector not understood: %r", selector)
+                return ()
+            if p.group(1):
+                ids.append(p.group(1).lower())
+            elif p.group(2):
+                classes.append(p.group(2).lower())
+            elif p.group(3):
+                value = next((g for g in p.group(5, 6, 7) if g is not None), "")
+                conds.append((p.group(3).lower(), p.group(4) or "", value.lower()))
+            pos = p.end()
+        compounds.append((None if tag in ("", "*") else tag, tuple(ids), tuple(classes), tuple(conds)))
+    return tuple(compounds)
+
+
+def _element_matches(el: _Element, compound: _Compound) -> bool:
+    _, attrs, _ = el
+    _, ids, classes, conds = compound
+    if ids and attrs.get("id", "").lower() not in ids:
+        return False
+    if classes:
+        have = attrs.get("class", "").lower().split()
+        if any(c not in have for c in classes):
+            return False
+    for name, op, want in conds:
+        value = attrs.get(name)
+        if value is None:
+            return False
+        value = value.lower()  # case-insensitive, as _check_dom_pattern is
+        if op == "=" and value != want:
+            return False
+        if op == "*=" and want not in value:
+            return False
+        if op == "^=" and not value.startswith(want):
+            return False
+        if op == "$=" and not value.endswith(want):
+            return False
+        if op == "~=" and want not in value.split():
+            return False
+        if op == "|=" and not (value == want or value.startswith(want + "-")):
+            return False
+    return True
+
+
+def _match_dom_checks(selector: str, checks: dict, page: _Page) -> tuple[int, str] | None:
+    """(confidence, version) for the first element matching `selector`
+    whose text and attributes all satisfy `checks`; None if none does.
+
+    An empty pattern means "present": the attribute must exist, any text
+    passes. Confidence is the lowest declared on the satisfied patterns.
+    """
+    text_check = _parse_pattern(checks["text"]) if checks.get("text") else None
+    attr_checks = [
+        (name.lower(), *_parse_pattern(pattern))
+        for name, pattern in (checks.get("attributes") or {}).items()
+    ]
+    for compound in _parse_selector(selector):
+        for el in page.candidates(compound):
+            if not _element_matches(el, compound):  # candidates() already matched the tag
+                continue
+            confidence, version = 100, ""
+            satisfied = True
+            if text_check is not None:
+                pat, mi = text_check
+                m = _safe_match(pat, page.text_of(el)) if pat else None
+                if pat and not m:
+                    continue
+                confidence = min(confidence, mi.get("confidence", 100))
+                version = (m and _extract_version(m, mi)) or version
+            for name, pat, mi in attr_checks:
+                value = el[1].get(name)
+                if value is None:
+                    satisfied = False
+                    break
+                m = _safe_match(pat, value) if pat else None
+                if pat and not m:
+                    satisfied = False
+                    break
+                confidence = min(confidence, mi.get("confidence", 100))
+                version = version or (m and _extract_version(m, mi)) or ""
+            if satisfied:
+                return confidence, version
+    return None

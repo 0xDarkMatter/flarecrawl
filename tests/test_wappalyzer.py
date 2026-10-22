@@ -1713,3 +1713,128 @@ def test_custom_overlay_unified_bokun_carries_both_pattern_sets():
     assert "bokunWidget" in html_pats
     assert "BokunWidgetsLoader" in html_pats
 
+
+
+# ---------------------------------------------------------------------------
+# DOM checks are scoped to the elements the selector names.
+#
+# A `dom` entry `{selector: {"attributes": {attr: pattern}}}` (or `"text"`)
+# means "an element matching `selector` whose `attr` (or text) matches
+# `pattern`". The engine used to run `pattern` over the whole document:
+# wrong matches from unrelated text, `^`-anchored patterns that could never
+# fire, no version extraction, and catastrophic backtracking on big pages
+# (upstream Tailwind's `assets.*index\.v...` cost 10 s on a 1.4 MB page).
+# ---------------------------------------------------------------------------
+
+
+def _tiny_client(tmp_path: Path, techs: dict) -> WappalyzerClient:
+    """A client whose DB holds only `techs`, so a test times one fingerprint."""
+    (tmp_path / "a.json").write_text(json.dumps(techs), encoding="utf-8")
+    (tmp_path / "categories.json").write_text(
+        json.dumps({"1": {"name": "X", "groups": []}}), encoding="utf-8"
+    )
+    (tmp_path / "groups.json").write_text("{}", encoding="utf-8")
+    return WappalyzerClient(data_dir=tmp_path)
+
+
+# Upstream enthec Tailwind CSS (t.json), verbatim.
+_TAILWIND_DOM = {
+    "Tailwind CSS": {
+        "cats": [1],
+        "dom": {
+            "link[rel='stylesheet'][href*='.css']": {
+                "attributes": {"href": r"assets.*index\.v(\d+\.\d+\.\d+)\.css\;version:\1"}
+            }
+        },
+    }
+}
+
+
+def test_dom_attribute_pattern_does_not_backtrack_over_whole_page(tmp_path):
+    """Many "assets" words in body text and no matching link must stay fast.
+
+    Against the whole document the greedy `.*` backtracks from every
+    "assets" (~4 s for this page, 47 s for westernaustralia.com); against
+    the one link's href it is instant.
+    """
+    import time as _t
+
+    w = _tiny_client(tmp_path, _TAILWIND_DOM)
+    html = (
+        '<html><head><link rel="stylesheet" href="/main.css"></head><body><p>'
+        + "assets/x " * 10_000
+        + "</p></body></html>"
+    )
+    w.analyze(html="<p>warm</p>")  # load the DB outside the timed call
+    t0 = _t.perf_counter()
+    detections = w.analyze(html=html)
+    elapsed = _t.perf_counter() - t0
+    assert elapsed < 1.0, f"dom attribute check took {elapsed:.1f}s"
+    assert not detections
+
+
+def test_dom_attribute_pattern_ignores_text_outside_the_element(tmp_path):
+    """The href pattern appearing in body copy is not the link's href."""
+    w = _tiny_client(tmp_path, _TAILWIND_DOM)
+    html = (
+        '<link rel="stylesheet" href="/main.css">'
+        "<p>We moved assets/index.v3.4.1.css to the CDN.</p>"
+    )
+    assert w.analyze(html=html) == []
+
+
+def test_dom_attribute_version_comes_from_the_matching_element():
+    """Tailwind's version is read from the stylesheet link's href."""
+    w = WappalyzerClient()
+    html = (
+        '<html><head><link rel="stylesheet" '
+        'href="https://cdn.example.com/assets/index.v3.4.1.css"></head>'
+        "<body></body></html>"
+    )
+    tailwind = next((d for d in w.analyze(html=html) if d.name == "Tailwind CSS"), None)
+    assert tailwind is not None
+    assert tailwind.version == "3.4.1"
+
+
+def test_dom_anchored_attribute_pattern_fires_on_the_element(tmp_path):
+    """`^` anchors to the attribute value, so it can match at all."""
+    w = _tiny_client(tmp_path, {
+        "Amazon Associates": {
+            "cats": [1],
+            "dom": {"a[href*='amazon.com']": {
+                "attributes": {"href": "^https?://amazon.com.+&tag="}}},
+        }
+    })
+    html = '<p>Buy</p><a class="x" href="https://amazon.com/dp/1?a=1&tag=me-20">it</a>'
+    assert [d.name for d in w.analyze(html=html)] == ["Amazon Associates"]
+
+
+def test_dom_bare_attribute_selector_reads_its_version(tmp_path):
+    """`[ng-version]` (no tag, no value) still names its elements."""
+    w = _tiny_client(tmp_path, {
+        "Angular": {
+            "cats": [1],
+            "dom": {"[ng-version]": {"attributes": {"ng-version": r"^([\d\.]+)\;version:\1"}}},
+        }
+    })
+    detections = w.analyze(html='<app-root ng-version="17.3.2"></app-root>')
+    assert [(d.name, d.version) for d in detections] == [("Angular", "17.3.2")]
+
+
+def test_dom_text_pattern_is_scoped_to_the_element_and_reads_version(tmp_path):
+    """`text` is the element's text: matched there only, version extracted."""
+    w = _tiny_client(tmp_path, {
+        "Atlassian Confluence": {
+            "cats": [1],
+            "dom": {"li.print-only": {"text": r"Atlassian Confluence ([\d.]+)\;version:\1"}},
+        }
+    })
+    inside = '<ul><li class="print-only">Powered by Atlassian Confluence 8.5.4</li></ul>'
+    outside = (
+        '<ul><li class="print-only">Print</li></ul>'
+        "<p>We migrated off Atlassian Confluence 7.1 last year.</p>"
+    )
+    assert [(d.name, d.version) for d in w.analyze(html=inside)] == [
+        ("Atlassian Confluence", "8.5.4")
+    ]
+    assert w.analyze(html=outside) == []

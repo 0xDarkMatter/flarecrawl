@@ -15,6 +15,18 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   asset paths (src/href only); never the bare word "Craft".
 - **Quandoo:** scriptSrc `quandoo\.\w+` (regional hosts), merged from Fathom's overlay.
 
+### Fixed
+
+- **tech-detect: `dom` attribute/text checks run on the element, not the whole page.**
+  `{selector: {"attributes": {attr: pattern}}}` used to search the entire HTML, so
+  greedy upstream patterns backtracked across big pages (Tailwind's
+  `assets.*index\.v...` took 10 s on a 1.4 MB page), text outside the element matched,
+  `^`-anchored patterns never fired and no version was read. Patterns now run against
+  the attribute value / text of elements matching the selector, and versions are
+  extracted (Angular `ng-version`, Tailwind, Gutenberg, styled-components). Inline
+  script/style text is built once per call instead of once per fingerprint.
+  westernaustralia.com/au/home (1.4 MB): `analyze()` 43-49 s -> 7-8 s.
+
 ## [0.31.1] - 2026-06-17
 
 ### Fixed
