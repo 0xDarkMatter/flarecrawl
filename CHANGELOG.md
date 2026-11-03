@@ -17,6 +17,13 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **`design extract` no longer crashes on Tailwind v4 colours.** Chrome computes
+  `oklab()`/`oklch()`/`lab()`/`lch()` for CSS Color 4 palettes, and the collector stored
+  the raw string as a token's `hex`, so the WCAG scorer died with
+  `invalid literal for int() with base 16: 'ok'`. Colours are now converted to sRGB hex
+  where they are collected (also modern `rgb(r g b / a)` and `hsl()`); anything that
+  cannot be converted (`color-mix()`, `color(display-p3 ...)`) or is fully transparent
+  is dropped, and the contrast scorer skips a bad pair instead of aborting the report.
 - **tech-detect: `dom` attribute/text checks run on the element, not the whole page.**
   `{selector: {"attributes": {attr: pattern}}}` used to search the entire HTML, so
   greedy upstream patterns backtracked across big pages (Tailwind's

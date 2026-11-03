@@ -342,23 +342,159 @@ EXTRACT_JS: str = """
 # 2. Token processing
 # ------------------------------------------------------------------
 
-_RGB_RE = re.compile(
-    r"rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*[\d.]+)?\s*\)"
+# Colour normalisation. Every colour token's `hex` field must be a real
+# 6-digit sRGB hex: wcag_contrast, the coherence scorer and both report
+# formats parse or render it as one. getComputedStyle does NOT always return
+# rgb(): Chrome keeps the authored space for CSS Color 4 functions, so
+# Tailwind v4 sites (oklch palette) compute oklab()/oklch()/lab() values, and
+# one of those stored as `hex` crashed `design extract` (2026-11-03,
+# visitechucamoama.com.au). So convert here, at collection, and return None
+# for anything unconvertible (color-mix(), color(display-p3 ...), keywords)
+# so the caller drops it rather than passing a non-hex string on.
+#
+# Conversion math and matrices: CSS Color Module Level 4, section 17
+# (https://www.w3.org/TR/css-color-4/#color-conversion-code); OKLab from
+# Ottosson (https://bottosson.github.io/posts/oklab/). Out-of-gamut values
+# are clipped per channel. Expected values in tests/test_design.py were
+# cross-checked against coloraide, an independent implementation.
+
+_HEX_RE = re.compile(r"#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})")
+_COLOR_FUNC_RE = re.compile(r"([a-z]+)\(([^()]*)\)")
+
+# Percent reference ranges (CSS Color 4): what 100% means per channel.
+_PCT_OKLAB_AB = 0.4
+_PCT_OKLCH_C = 0.4
+_PCT_LAB_AB = 125.0
+_PCT_LCH_C = 150.0
+
+# CIE Lab is D50-relative (CSS Color 4 section 9).
+_D50_WHITE = (0.3457 / 0.3585, 1.0, (1.0 - 0.3457 - 0.3585) / 0.3585)
+_D50_TO_D65 = (
+    (0.955473421488075, -0.02309845494876471, 0.06325924320057072),
+    (-0.0283697093338637, 1.0099953980813041, 0.021041441191917323),
+    (0.012314014864481998, -0.020507649298898964, 1.330365926242124),
+)
+_XYZ_D65_TO_LINEAR_SRGB = (
+    (3.2409699419045226, -1.537383177570094, -0.4986107602930034),
+    (-0.9692436362808796, 1.8759675015077202, 0.04155505740717559),
+    (0.05563007969699366, -0.20397695888897652, 1.0569715142428786),
 )
 
 
-def _rgb_to_hex(rgb_str: str) -> str:
-    """Convert rgb()/rgba() string to #hex."""
-    m = _RGB_RE.match(rgb_str.strip())
-    if m:
-        r, g, b = int(m.group(1)), int(m.group(2)), int(m.group(3))
-        return f"#{r:02x}{g:02x}{b:02x}"
-    if rgb_str.startswith("#"):
-        h = rgb_str.strip()
-        if len(h) == 4:
-            return f"#{h[1]*2}{h[2]*2}{h[3]*2}"
-        return h.lower()
-    return rgb_str.strip()
+def _num(tok: str, pct_ref: float = 1.0) -> float:
+    """One channel value; `none` is 0, and N% means N/100 of `pct_ref`."""
+    if tok == "none":
+        return 0.0
+    if tok.endswith("%"):
+        return float(tok[:-1]) / 100.0 * pct_ref
+    return float(tok)
+
+
+def _hue_deg(tok: str) -> float:
+    if tok == "none":
+        return 0.0
+    # "grad" before "rad": "grad" also ends in "rad".
+    for unit, factor in (("deg", 1.0), ("grad", 0.9), ("rad", 180 / math.pi), ("turn", 360.0)):
+        if tok.endswith(unit):
+            return float(tok[: -len(unit)]) * factor
+    return float(tok)
+
+
+def _mat3(m: tuple, v: tuple[float, float, float]) -> tuple[float, float, float]:
+    return tuple(sum(m[i][j] * v[j] for j in range(3)) for i in range(3))  # type: ignore[return-value]
+
+
+def _oklab_to_linear_srgb(lightness: float, a: float, b: float) -> tuple[float, float, float]:
+    l_ = (lightness + 0.3963377774 * a + 0.2158037573 * b) ** 3
+    m_ = (lightness - 0.1055613458 * a - 0.0638541728 * b) ** 3
+    s_ = (lightness - 0.0894841775 * a - 1.2914855480 * b) ** 3
+    return (
+        4.0767416621 * l_ - 3.3077115913 * m_ + 0.2309699292 * s_,
+        -1.2684380046 * l_ + 2.6097574011 * m_ - 0.3413193965 * s_,
+        -0.0041960863 * l_ - 0.7034186147 * m_ + 1.7076147010 * s_,
+    )
+
+
+def _lab_to_linear_srgb(lightness: float, a: float, b: float) -> tuple[float, float, float]:
+    kappa, eps = 24389 / 27, 216 / 24389
+    f1 = (lightness + 16) / 116
+    f0 = a / 500 + f1
+    f2 = f1 - b / 200
+    x = f0 ** 3 if f0 ** 3 > eps else (116 * f0 - 16) / kappa
+    y = f1 ** 3 if lightness > kappa * eps else lightness / kappa
+    z = f2 ** 3 if f2 ** 3 > eps else (116 * f2 - 16) / kappa
+    xyz_d50 = (x * _D50_WHITE[0], y * _D50_WHITE[1], z * _D50_WHITE[2])
+    return _mat3(_XYZ_D65_TO_LINEAR_SRGB, _mat3(_D50_TO_D65, xyz_d50))
+
+
+def _srgb_encode(c: float) -> float:
+    sign = -1.0 if c < 0 else 1.0
+    c = abs(c)
+    return sign * (1.055 * c ** (1 / 2.4) - 0.055) if c > 0.0031308 else sign * 12.92 * c
+
+
+def _srgb_to_hex(r: float, g: float, b: float) -> str:
+    """Gamma-encoded sRGB in 0..1 (clipped) to #rrggbb."""
+    return "#" + "".join(f"{int(max(0.0, min(1.0, c)) * 255 + 0.5):02x}" for c in (r, g, b))
+
+
+def _rgb_to_hex(rgb_str: str) -> str | None:
+    """Normalise a computed CSS colour to #rrggbb, or None if it can't be.
+
+    Handles hex, rgb()/rgba() and hsl()/hsla() in legacy or space syntax,
+    and lab()/lch()/oklab()/oklch(). Alpha is not composited: a token names
+    the authored colour, and the collector does not capture the backdrop it
+    sits on (rgba() was always handled this way). A fully transparent colour
+    is not a token, so alpha 0 returns None.
+    """
+    s = rgb_str.strip().lower()
+    if m := _HEX_RE.fullmatch(s):
+        h = m.group(1)
+        if len(h) in (3, 4):
+            h = "".join(ch * 2 for ch in h)
+        if len(h) == 8 and h[6:] == "00":
+            return None
+        return f"#{h[:6]}"
+    m = _COLOR_FUNC_RE.fullmatch(s)
+    if not m:
+        return None
+    func, body = m.groups()
+    channels_part, _, alpha_part = body.partition("/")
+    toks = [t for t in re.split(r"[\s,]+", channels_part.strip()) if t]
+    try:
+        if len(toks) == 4 and not alpha_part:  # legacy rgba(r, g, b, a)
+            alpha_part = toks.pop()
+        if len(toks) != 3:
+            return None
+        if alpha_part and _num(alpha_part.strip()) <= 0:
+            return None
+        c0, c1, c2 = toks
+        if func in ("rgb", "rgba"):
+            return _srgb_to_hex(*(_num(t, 255.0) / 255.0 for t in toks))
+        if func in ("hsl", "hsla"):
+            # Saturation/lightness are percentages with or without the % sign.
+            sat = float(c1.rstrip("%")) / 100
+            light = float(c2.rstrip("%")) / 100
+            return _srgb_to_hex(*colorsys.hls_to_rgb((_hue_deg(c0) % 360) / 360, light, sat))
+        if func in ("oklab", "oklch"):
+            lightness = _num(c0)
+            if func == "oklab":
+                a, b = _num(c1, _PCT_OKLAB_AB), _num(c2, _PCT_OKLAB_AB)
+            else:
+                chroma, hue = _num(c1, _PCT_OKLCH_C), math.radians(_hue_deg(c2))
+                a, b = chroma * math.cos(hue), chroma * math.sin(hue)
+            return _srgb_to_hex(*map(_srgb_encode, _oklab_to_linear_srgb(lightness, a, b)))
+        if func in ("lab", "lch"):
+            lightness = _num(c0, 100.0)
+            if func == "lab":
+                a, b = _num(c1, _PCT_LAB_AB), _num(c2, _PCT_LAB_AB)
+            else:
+                chroma, hue = _num(c1, _PCT_LCH_C), math.radians(_hue_deg(c2))
+                a, b = chroma * math.cos(hue), chroma * math.sin(hue)
+            return _srgb_to_hex(*map(_srgb_encode, _lab_to_linear_srgb(lightness, a, b)))
+    except ValueError:
+        return None
+    return None
 
 
 def _parse_px(value: str) -> float | None:
@@ -432,6 +568,8 @@ def process_tokens(raw_data: dict) -> dict:
     color_map: dict[str, dict] = {}
     for entry in color_entries:
         hex_val = _rgb_to_hex(entry.get("value", ""))
+        if hex_val is None:
+            continue
         prop = entry.get("property", "")
         count = entry.get("count", 1)
         ctx = entry.get("context", "")
@@ -643,12 +781,12 @@ def process_tokens(raw_data: dict) -> dict:
 # ------------------------------------------------------------------
 
 def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
-    """Convert hex color to RGB tuple."""
-    h = hex_color.lstrip("#")
+    """Convert #rgb or #rrggbb to an RGB tuple; ValueError on anything else."""
+    h = hex_color.strip().lstrip("#")
     if len(h) == 3:
         h = h[0] * 2 + h[1] * 2 + h[2] * 2
-    if len(h) < 6:
-        h = h.ljust(6, "0")
+    if len(h) != 6:
+        raise ValueError(f"not a hex colour: {hex_color!r}")
     return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
 
 
@@ -689,7 +827,12 @@ def calculate_all_contrasts(colors: dict) -> list[dict]:
     results = []
     for tc in text_colors:
         for bc in bg_colors:
-            contrast = wcag_contrast(tc["hex"], bc["hex"])
+            # One unparseable colour must not abort the whole report; the
+            # pair is skipped and the rest are still scored.
+            try:
+                contrast = wcag_contrast(tc["hex"], bc["hex"])
+            except ValueError:
+                continue
             results.append({
                 "foreground": tc["hex"],
                 "background": bc["hex"],

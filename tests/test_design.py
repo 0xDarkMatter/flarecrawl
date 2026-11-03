@@ -516,7 +516,71 @@ class TestRgbToHex:
         assert _rgb_to_hex("#2563eb") == "#2563eb"
         assert _rgb_to_hex("#AABBCC") == "#aabbcc"
 
-    def test_unknown_format(self):
+    def test_hsl_converts(self):
         from flarecrawl.design import _rgb_to_hex
 
-        assert _rgb_to_hex("hsl(200, 50%, 50%)") == "hsl(200, 50%, 50%)"
+        assert _rgb_to_hex("hsl(200, 50%, 50%)") == "#4095bf"
+
+    def test_unconvertible_value_is_dropped_not_passed_on_as_hex(self):
+        from flarecrawl.design import _rgb_to_hex
+
+        assert _rgb_to_hex("color-mix(in srgb, red, blue)") is None
+        assert _rgb_to_hex("transparent") is None
+        assert _rgb_to_hex("") is None
+
+
+class TestTailwindV4ColorSpaces:
+    """Tailwind v4 sites compute oklab()/oklch()/lab() colours (Chrome keeps
+    the authored space in getComputedStyle). Expected hex values come from
+    coloraide, an independent CSS Color 4 implementation, and the two brand
+    tokens are visitechucamoama.com.au's real theme (#142632) and accent
+    (#fab27f) as Chrome serialises them."""
+
+    @pytest.mark.parametrize("css, expected", [
+        ("oklab(0.952742 0.000630111 0.0168119 / 0.8)", "#f4efe3"),
+        ("oklab(0.258978 -0.016936 -0.028191)", "#142632"),
+        ("oklch(0.258978 0.032887 239.004)", "#142632"),
+        ("oklch(0.820475 0.10725 55.9273)", "#fab27f"),
+        ("lab(78.7363 22.9022 36.979)", "#fab27f"),
+        ("lch(14.0503 11.2707 246.503)", "#142632"),
+        ("rgb(20 38 50 / 0.5)", "#142632"),
+    ])
+    def test_converts_to_srgb_hex(self, css, expected):
+        from flarecrawl.design import _rgb_to_hex
+
+        assert _rgb_to_hex(css) == expected
+
+    def test_fully_transparent_modern_colour_is_not_a_token(self):
+        from flarecrawl.design import _rgb_to_hex
+
+        assert _rgb_to_hex("oklab(0 0 0 / 0)") is None
+
+    def test_oklab_background_does_not_crash_scoring(self):
+        """visitechucamoama.com.au (2026-11-03): an oklab() background reached
+        wcag_contrast as `hex` and died in int(..., 16)."""
+        from flarecrawl.design import format_design_md, process_tokens, score_coherence
+
+        raw = {"colors": [
+            {"property": "color", "value": "rgb(20, 38, 50)", "count": 9, "context": "p"},
+            {"property": "background-color",
+             "value": "oklab(0.952742 0.000630111 0.0168119 / 0.8)", "count": 4, "context": "div"},
+            {"property": "background-color",
+             "value": "color-mix(in oklab, red, blue)", "count": 2, "context": "div"},
+        ]}
+        tokens = process_tokens(raw)
+        hexes = {c["hex"] for c in tokens["colors"]["all"]}
+        assert hexes == {"#142632", "#f4efe3"}
+
+        coherence = score_coherence(tokens)
+        assert "accessibility" in coherence["categories"]
+        assert "#f4efe3" in format_design_md(tokens, coherence, "https://example.com")
+
+    def test_contrast_scorer_skips_a_malformed_hex(self):
+        from flarecrawl.design import calculate_all_contrasts
+
+        colors = {"by_role": {
+            "text": [{"hex": "#000000"}, {"hex": "oklab(0.9 0 0)"}],
+            "background": [{"hex": "#ffffff"}],
+        }}
+        results = calculate_all_contrasts(colors)
+        assert [(r["foreground"], r["background"]) for r in results] == [("#000000", "#ffffff")]
